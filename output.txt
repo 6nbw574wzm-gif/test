@@ -1,0 +1,508 @@
+((.venv) ) john@bogon CardioModel % >....                                                     
+codec = CardioCodec(CodecConfig(**ckpt["codec_config"]))
+codec.load_state_dict(ckpt["model_state_dict"])
+codec.eval()
+
+vq = codec.quantizer.rvq.layers[0]
+
+print("========== VQ CONFIG ==========")
+for name in [
+    "codebook_size",
+    "dim",
+    "use_cosine_sim",
+    "use_ cosine_sim",
+    "kmeans_init",
+    "threshold_ema_dead_code",
+    "rotation_trick",
+]:
+    if hasattr(vq, name.replace(" ", "")):
+        key = name.replace(" ", "")
+        print(key, getattr(vq, key))
+
+print("\n========== CODEBOOK ==========")
+print("Embedding:", vq._codebook.embed.shape)
+print("Embedding normalized:", torch.nn.functional.normalize(
+    vq._codebook.embed[0], dim=-1
+).shape)
+
+print("\n========== FORWARD SOURCE ==========")
+print(inspect.getsource(VectorQuantize.forward))
+
+print("\n========== CODEBOOK SOURCE ==========")
+print(inspect.getsource(type(vq._codebook).forward))
+PY
+========== VQ CONFIG ==========
+codebook_size 64
+dim 8
+use_cosine_sim False
+use_cosine_sim False
+rotation_trick True
+
+========== CODEBOOK ==========
+Embedding: torch.Size([1, 64, 8])
+Embedding normalized: torch.Size([64, 8])
+
+========== FORWARD SOURCE ==========
+    def forward(
+        self,
+        x,
+        indices = None,
+        mask = None,
+        lens = None,
+        topk = None,
+        sample_codebook_temp = None,
+        freeze_codebook = None,
+        return_loss_breakdown = False,
+        codebook_transform_fn: Callable | None = None,
+        ema_update_weight: Tensor | None = None,
+        accum_ema_update = False,
+        ema_update = None
+    ):
+        orig_input, input_requires_grad = x, x.requires_grad
+
+        is_topk = exists(topk)
+
+        if is_topk:
+            topk = min(int(topk), self.codebook_size)
+
+            assert (
+                self.heads == 1
+                and topk > 0
+                and not (self.commitment_use_cross_entropy_loss and self.training)
+                and not (exists(self.in_place_codebook_optimizer) and self.training)
+            ), 'topk codes only supported for single-head codebooks without cross entropy commitment loss or in-place codebook optimizer'
+
+        # freezing codebook
+
+        freeze_codebook = default(freeze_codebook, self.freeze_codebook)
+
+        # handle masking, either passed in as `mask` or `lens`
+
+        assert not (exists(mask) and exists(lens))
+
+        if exists(lens):
+            mask = lens_to_mask(lens, x.shape[1])
+
+        # handle one token given
+
+        only_one = x.ndim == 2
+
+        if only_one:
+            assert not exists(mask)
+            x = rearrange(x, 'b d -> b 1 d')
+
+        shape, dtype, device, heads, is_multiheaded, codebook_size, return_loss = x.shape, x.dtype, x.device, self.heads, self.heads > 1, self.codebook_size, exists(indices)
+
+        need_transpose = not self.channel_last and not self.accept_image_fmap and not self.accept_3d_fmap and not only_one
+        should_inplace_optimize = exists(self.in_place_codebook_optimizer)
+
+        # rearrange inputs
+
+        if self.accept_image_fmap:
+            assert not exists(mask)
+            height, width = x.shape[-2:]
+            x = rearrange(x, 'b c h w -> b (h w) c')
+
+        if self.accept_3d_fmap:
+            assert not exists(mask)
+            depth, height, width = x.shape[-3:]
+            x = rearrange(x, 'b c d h w -> b (d h w) c')
+
+        if need_transpose:
+            x = rearrange(x, 'b d n -> b n d')
+            orig_input = rearrange(orig_input, 'b d n -> b n d')
+
+        # project input
+
+        x = self.project_in(x)
+
+        # handle multi-headed separate codebooks
+
+        x = self.maybe_split_heads_from_input(x)
+
+        # l2norm for cosine sim, otherwise identity
+
+        x = self._codebook.transform_input(x)
+
+        # codebook forward kwargs
+
+        codebook_forward_kwargs = dict(
+            sample_codebook_temp = sample_codebook_temp,
+            mask = mask,
+            freeze_codebook = freeze_codebook,
+            codebook_transform_fn = codebook_transform_fn,
+            ema_update_weight = ema_update_weight,
+            accum_ema_update = accum_ema_update,
+            ema_update = ema_update and not is_topk,
+            topk = topk
+        )
+
+        # quantize
+
+        quantize, embed_ind, distances = self._codebook(x, **codebook_forward_kwargs)
+
+        quantize = quantize.type(dtype)
+
+        # losses for loss breakdown
+
+        commit_loss = orthogonal_reg_loss = inplace_optimize_loss = codebook_diversity_loss = self.zero
+
+        # one step in-place update
+
+        if should_inplace_optimize and self.training and not freeze_codebook:
+
+            if exists(mask):
+                loss = F.mse_loss(quantize, x.detach(), reduction = 'none')
+
+                loss_mask = mask
+                if is_multiheaded:
+                    loss_mask = repeat(mask, 'b n -> c (b h) n', c = loss.shape[0], h = loss.shape[1] // mask.shape[0])
+
+                loss = loss[loss_mask].mean()
+
+            else:
+                loss = F.mse_loss(quantize, x.detach())
+
+            loss.backward()
+
+            if not self.manual_in_place_optimizer_update:
+                self.update_in_place_optimizer()
+
+            inplace_optimize_loss = loss
+
+            # quantize again
+
+            codebook_forward_kwargs.update(update_usage = False)
+            quantize, embed_ind, distances = self._codebook(x, **codebook_forward_kwargs)
+
+        if is_topk:
+            x = repeat(x, '... d -> ... k d', k = topk)
+
+        if self.training:
+            maybe_detach = torch.detach if not self.learnable_codebook or freeze_codebook else identity
+
+            commit_quantize = maybe_detach(quantize)
+
+            # spare rotation trick calculation if inputs do not need gradients
+
+            if input_requires_grad and self.route_gradients_to_input:
+
+                if self.rotation_trick:
+                    quantize = rotate_to(x, quantize)
+                elif self.directional_reparam:
+                    quantize = directional_reparam(x, quantize, self.directional_reparam_variance)
+                else:
+                    # standard STE to get gradients through VQ layer.
+                    quantize = straight_through(x, quantize)
+
+            if self.sync_update_v > 0.:
+                # (21) in https://minyoungg.github.io/vqtorch/assets/draft_050523.pdf
+                quantize = quantize + self.sync_update_v * (quantize - quantize.detach())
+
+        # function for calculating cross entropy loss to distance matrix
+        # used for (1) naturalspeech2 training residual vq latents to be close to the correct codes and (2) cross-entropy based commitment loss
+
+        def calculate_ce_loss(codes):
+            if not is_multiheaded:
+                dist_einops_eq = '1 b n l -> b l n'
+            elif self.separate_codebook_per_head:
+                dist_einops_eq = 'c b n l -> b l n c'
+            else:
+                dist_einops_eq = '1 (b h) n l -> b l n h'
+
+            ce_loss = F.cross_entropy(
+                rearrange(distances, dist_einops_eq, b = shape[0]),
+                codes,
+                ignore_index = -1
+            )
+
+            return ce_loss
+
+        # if returning cross entropy loss on codes that were passed in
+
+        if return_loss:
+            return quantize, calculate_ce_loss(indices)
+
+        # transform embedding indices
+
+        if is_multiheaded:
+            if self.separate_codebook_per_head:
+                embed_ind = rearrange(embed_ind, 'h b n -> b n h', h = heads)
+            else:
+                embed_ind = rearrange(embed_ind, '1 (b h) n -> b n h', h = heads)
+
+        if self.accept_image_fmap:
+            embed_ind = rearrange(embed_ind, 'b (h w) ... -> b h w ...', h = height, w = width)
+
+        if self.accept_3d_fmap:
+            embed_ind = rearrange(embed_ind, 'b (d h w) ... -> b d h w ...', d = depth, h = height, w = width)
+
+        if only_one:
+            embed_ind = rearrange(embed_ind, 'b 1 ... -> b ...')
+
+        # aggregate loss
+
+        loss = self.zero
+
+        if self.training:
+            loss.requires_grad_()
+
+        if is_topk and not self.training:
+            commit_loss = F.mse_loss(quantize, x, reduction = 'none')
+            commit_loss = reduce(commit_loss, '... k d -> ... k', 'mean')
+
+            if exists(mask):
+                commit_loss = einx.where('b n, b n ... k, -> b n ... k', mask, commit_loss, 0.)
+
+            loss = commit_loss * self.commitment_weight if self.has_commitment_loss else commit_loss
+
+        if self.training:
+            # calculate codebook diversity loss (negative of entropy) if needed
+
+            if self.has_codebook_diversity_loss:
+                prob = (distances * self.codebook_diversity_temperature).softmax(dim = -1)
+                avg_prob = reduce(prob, '... n l -> n l', 'mean')
+                codebook_diversity_loss = -entropy(avg_prob).mean()
+
+                loss = loss + codebook_diversity_loss * self.codebook_diversity_loss_weight
+
+            # commitment loss
+
+            if self.has_commitment_loss:
+                if self.commitment_use_cross_entropy_loss:
+                    if exists(mask):
+                        ce_loss_mask = mask
+                        if is_multiheaded:
+                            ce_loss_mask = repeat(ce_loss_mask, 'b n -> b n h', h = heads)
+
+                        embed_ind.masked_fill_(~ce_loss_mask, -1)
+
+                    commit_loss = calculate_ce_loss(embed_ind)
+                else:
+                    if is_topk:
+                        commit_loss = F.mse_loss(commit_quantize, x, reduction = 'none')
+                        commit_loss = reduce(commit_loss, '... k d -> ... k', 'mean')
+
+                        if exists(mask):
+                            commit_loss = einx.where('b n, b n ... k, -> b n ... k', mask, commit_loss, 0.)
+
+                    elif exists(mask):
+                        # with variable lengthed sequences
+                        commit_loss = F.mse_loss(commit_quantize, orig_input, reduction = 'none')
+
+                        loss_mask = mask
+                        if is_multiheaded:
+                            loss_mask = repeat(loss_mask, 'b n -> c (b h) n', c = commit_loss.shape[0], h = commit_loss.shape[1] // mask.shape[0])
+
+                        commit_loss = commit_loss[loss_mask].mean()
+                    else:
+                        commit_loss = F.mse_loss(commit_quantize, x)
+
+                loss = loss + commit_loss * self.commitment_weight
+
+            if self.has_codebook_orthogonal_loss:
+                codebook = self._codebook.embed
+
+                # only calculate orthogonal loss for the activated codes for this batch
+
+                if self.orthogonal_reg_active_codes_only:
+                    assert not (is_multiheaded and self.separate_codebook_per_head), 'orthogonal regularization for only active codes not compatible with multi-headed with separate codebooks yet'
+                    unique_code_ids = torch.unique(embed_ind)
+                    codebook = codebook[:, unique_code_ids]
+
+                num_codes = codebook.shape[-2]
+
+                if exists(self.orthogonal_reg_max_codes) and num_codes > self.orthogonal_reg_max_codes:
+                    rand_ids = torch.randperm(num_codes, device = device)[:self.orthogonal_reg_max_codes]
+                    codebook = codebook[:, rand_ids]
+
+                orthogonal_reg_loss = orthogonal_loss_fn(codebook)
+                loss = loss + orthogonal_reg_loss * self.orthogonal_reg_weight
+
+        # reshape the topk loss to have the same shape as the embedding indices, if it is a per token loss
+
+        if is_topk and loss.ndim > 1:
+            if only_one:
+                loss = rearrange(loss, 'b 1 ... -> b ...')
+
+            if self.accept_image_fmap:
+                loss = rearrange(loss, 'b (h w) ... -> b h w ...', h = height, w = width)
+
+            if self.accept_3d_fmap:
+                loss = rearrange(loss, "b (d h w) ... -> b d h w ...", d = depth, h = height, w = width)
+
+        # handle multi-headed quantized embeddings
+
+        if is_multiheaded:
+            if self.separate_codebook_per_head:
+                quantize = rearrange(quantize, 'h b n d -> b n (h d)', h = heads)
+            else:
+                quantize = rearrange(quantize, '1 (b h) n d -> b n (h d)', h = heads)
+
+        # project out
+
+        quantize = self.project_out(quantize)
+
+        # if masking, only return quantized for where mask has True
+
+        if exists(mask):
+            masked_out_value = orig_input
+
+            if self.return_zeros_for_masked_padding:
+                masked_out_value = torch.zeros_like(orig_input)
+
+            if is_topk:
+                masked_out_value = repeat(masked_out_value, '... d -> ... k d', k = topk)
+
+            quantize = einx.where(
+                'b n, b n ... d, b n ... d -> b n ... d',
+                mask,
+                quantize,
+                masked_out_value
+            )
+
+            embed_ind = einx.where(
+                'b n, b n ..., -> b n ...',
+                mask,
+                embed_ind,
+                -1
+            )
+
+        # rearrange quantized embeddings
+
+        if need_transpose:
+            quantize = rearrange(quantize, 'b n ... d -> b d n ...')
+
+        if self.accept_image_fmap:
+            quantize = rearrange(quantize, 'b (h w) ... c -> b c h w ...', h = height, w = width)
+
+        if self.accept_3d_fmap:
+            quantize = rearrange(quantize, "b (d h w) ... c -> b c d h w ...", d=depth, h=height, w=width)
+
+        if only_one:
+            quantize = rearrange(quantize, 'b 1 ... d -> b ... d')
+
+        if not return_loss_breakdown:
+            return quantize, embed_ind, loss
+
+        loss_breakdown = LossBreakdown(commit_loss, codebook_diversity_loss, orthogonal_reg_loss, inplace_optimize_loss)
+
+        return quantize, embed_ind, loss, loss_breakdown
+
+
+========== CODEBOOK SOURCE ==========
+    @autocast('cuda', enabled = False)
+    def forward(
+        self,
+        x,
+        sample_codebook_temp = None,
+        mask = None,
+        freeze_codebook = False,
+        codebook_transform_fn: Callable | None = None,
+        ema_update_weight: Tensor | Callable | None = None,
+        accum_ema_update = False,
+        ema_update = None,
+        topk = None,
+        update_usage = True
+    ):
+        ema_update = default(ema_update, self.ema_update)
+
+        needs_codebook_dim = x.ndim < 4
+        sample_codebook_temp = default(sample_codebook_temp, self.sample_codebook_temp)
+
+        x = x.float()
+
+        if needs_codebook_dim:
+            x = rearrange(x, '... -> 1 ...')
+
+        dtype = x.dtype
+        flatten, unpack_one = pack_one(x, 'h * d')
+
+        is_topk = exists(topk)
+
+        if exists(mask):
+            mask = repeat(mask, 'b n -> c (b h n)', c = flatten.shape[0], h = flatten.shape[-2] // (mask.shape[0] * mask.shape[1]))
+
+        self.init_embed_(flatten, mask = mask)
+
+        if self.affine_param:
+            self.update_affine(flatten, self.embed, mask = mask)
+
+        # get maybe learnable codes
+
+        embed = self.embed if self.learnable_codebook else self.embed.detach()
+
+        embed = embed.to(dtype)
+
+        # maybe vq bridge
+
+        if exists(self.vq_bridge):
+            embed = self.vq_bridge(embed)
+
+        # affine params
+
+        if self.affine_param and exists(self.batch_mean):
+            codebook_std = self.codebook_variance.clamp(min = 1e-5).sqrt()
+            batch_std = self.batch_variance.clamp(min = 1e-5).sqrt()
+            embed = (embed - self.codebook_mean) * (batch_std / codebook_std) + self.batch_mean
+
+        # handle maybe implicit neural codebook
+        # and calculate distance
+
+        if exists(codebook_transform_fn):
+            transformed_embed = codebook_transform_fn(embed)
+            transformed_embed = rearrange(transformed_embed, 'h b n c d -> h (b n) c d')
+
+            if self.use_cosine_sim:
+                transformed_embed = l2norm(transformed_embed)
+                dist = einsum('h n d, h n c d -> h n c', flatten, transformed_embed)
+            else:
+                broadcastable_input = rearrange(flatten, '... d -> ... 1 d')
+                dist = -F.pairwise_distance(broadcastable_input, transformed_embed)
+        else:
+            if self.use_cosine_sim:
+                 dist = einsum('h n d, h c d -> h n c', flatten, embed)
+            else:
+                 dist = -cdist(flatten, embed)
+
+        # sample or argmax depending on temperature
+
+        embed_ind, embed_onehot = self.gumbel_sample(dist, dim = -1, topk = topk, temperature = sample_codebook_temp, training = self.training)
+
+        embed_ind = unpack_one(embed_ind, 'h * k' if is_topk else 'h *')
+
+        if exists(codebook_transform_fn):
+            transformed_embed = unpack_one(transformed_embed, 'h * c d')
+
+        if self.training or is_topk:
+            unpacked_onehot = unpack_one(embed_onehot, 'h * k c' if is_topk else 'h * c')
+
+            if exists(codebook_transform_fn):
+                quantize = einsum('h b n ... c, h b n c d -> h b n ... d', unpacked_onehot, transformed_embed)
+            else:
+                quantize = einsum('h b n ... c, h c d -> h b n ... d', unpacked_onehot, embed)
+
+        else:
+            if exists(codebook_transform_fn):
+                # quantize = einx.get_at('h b n [c] d, h b n -> h b n d', transformed_embed, embed_ind)
+
+                repeated_embed_ind = repeat(embed_ind, 'h b n -> h b n 1 d', d = transformed_embed.shape[-1])
+                quantize = transformed_embed.gather(-2, repeated_embed_ind)
+                quantize = rearrange(quantize, 'h b n 1 d -> h b n d')
+
+            else:
+                # quantize = einx.get_at('h [c] d, h b n -> h b n d', embed, embed_ind)
+
+                repeated_embed = repeat(embed, 'h c d -> h b c d', b = embed_ind.shape[1])
+                repeated_embed_ind = repeat(embed_ind, 'h b n -> h b n d', d = embed.shape[-1])
+                quantize = repeated_embed.gather(-2, repeated_embed_ind)
+
+        if self.training and update_usage and not freeze_codebook and not is_topk:
+            self.update_codebook(flatten, embed_onehot, mask = mask, ema_update_weight = ema_update_weight, accum_ema_update = accum_ema_update, ema_update = ema_update)
+
+        if needs_codebook_dim:
+            quantize, embed_ind = map(lambda t: rearrange(t, '1 ... -> ...'), (quantize, embed_ind))
+
+        dist = unpack_one(dist, 'h * d')
+
+        return quantize, embed_ind, dist
